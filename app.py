@@ -1,4 +1,5 @@
 import os
+import re
 import subprocess
 import tempfile
 import imageio_ffmpeg
@@ -19,6 +20,64 @@ PRESET_QUESTIONS = [
     ("Sade Yorum", "Çaldığım bu kısmı sade bir dille yorumla; şimdi neye odaklanayım?"),
     ("Şarkı Bilgileri", "Bu kayıttaki perde ve tel hareketine göre olası tempo/ritim hissini ve hangi tarz parçaya benzediğini sade anlat; net şarkı adı uydurma."),
 ]
+
+NAME_TRIGGERS = (
+    "benim adım ne",
+    "benim adim ne",
+    "adım ne",
+    "adim ne",
+    "ismim ne",
+    "ben kimim",
+    "adımı söyle",
+    "adimi soyle",
+    "ismimi söyle",
+    "ismimi soyle",
+)
+
+NAME_CAPTURE_RE = re.compile(
+    r"(?:\b(?:benim\s+adım|benim\s+adim|adım|adim|ismim|ben)\s*:?\s*([A-Za-zÇĞİÖŞÜçğıöşü]{2,25})|\b([A-Za-zÇĞİÖŞÜçğıöşü]{2,25})\s+(?:benim\s+adım|benim\s+adim|ismim)\b)",
+    re.IGNORECASE,
+)
+INVALID_NAME_WORDS = {
+    "bir", "şey", "sey", "kötü", "kotu", "iyi", "hoca", "öğrenci",
+    "ogrenci", "burada", "hazır", "hazir", "kimim", "ne",
+}
+
+OFF_TOPIC_KEYWORDS = (
+    "menemen", "tarif", "yemek", "nasıl yapılır", "nasil yapilir",
+    "futbol", "maç", "mac", "siyaset", "seçim", "secim",
+    "dolar", "borsa", "kripto", "hava durumu", "film", "dizi",
+)
+GUITAR_CONTEXT_KEYWORDS = (
+    "gitar", "tab", "nota", "perde", "tel", "akor", "gam", "ton",
+    "bpm", "metronom", "ritim", "tempo", "parmak", "egzersiz",
+    "geçiş", "gecis", "çal", "cal", "şarkı", "sarki", "kayıt", "kayit",
+)
+OFF_TOPIC_REPLY = (
+    "Bunu anlayamadım; ben yalnızca yüklenen gitar kaydı, tablatür, "
+    "perde/tel geçişleri ve çalışma temposu hakkında yardımcı olabilirim."
+)
+
+
+def _is_off_topic_question(question: str) -> bool:
+    q = (question or "").lower().strip()
+    if not q:
+        return False
+    if any(k in q for k in GUITAR_CONTEXT_KEYWORDS):
+        return False
+    return any(k in q for k in OFF_TOPIC_KEYWORDS)
+
+
+def extract_name_from_text(text: str):
+    if not text:
+        return None
+    match = NAME_CAPTURE_RE.search(text)
+    if not match:
+        return None
+    candidate = (match.group(1) or match.group(2) or "").strip(".,!?").capitalize()
+    if not candidate or candidate.lower() in INVALID_NAME_WORDS:
+        return None
+    return candidate
 
 
 def resolve_crnn_path() -> str:
@@ -92,8 +151,42 @@ def _answer_note_count_directly(ascii_tab, events_summary):
 
 def call_tutor_safe(ascii_tab, events_summary, user_question, engine_label, chat_history=None):
     q_low = (user_question or "").lower()
+
+    captured_name = extract_name_from_text(user_question or "")
+    if captured_name:
+        st.session_state.user_name = captured_name
+
+    if any(k in q_low for k in NAME_TRIGGERS):
+        saved_name = st.session_state.get("user_name")
+        if not saved_name and chat_history:
+            for m in chat_history:
+                if m.get("role") == "user":
+                    found = extract_name_from_text(m.get("content") or "")
+                    if found:
+                        saved_name = found
+                        st.session_state.user_name = found
+        if saved_name:
+            return f"Adın {saved_name}."
+        return "Henüz adını söylemedin; sohbete 'Ben ...' diyerek başlayabilirsin."
+
     if any(k in q_low for k in ("kaç nota", "kaç tane", "nota say", "kac nota", "kac tane")):
         return _answer_note_count_directly(ascii_tab, events_summary)
+
+    if _is_off_topic_question(user_question):
+        return OFF_TOPIC_REPLY
+
+    enriched_history = [
+        m for m in (chat_history or [])
+        if not (m.get("role") == "user" and _is_off_topic_question(m.get("content") or ""))
+        and not (m.get("role") == "assistant" and (m.get("content") or "").strip() == OFF_TOPIC_REPLY)
+    ]
+    saved_name = st.session_state.get("user_name")
+    if saved_name and not any(
+        m.get("role") == "user" and extract_name_from_text(m.get("content") or "")
+        for m in enriched_history
+    ):
+        enriched_history.insert(0, {"role": "user", "content": f"Benim adım {saved_name}."})
+
     try:
         return ask_guitar_tutor(
             ascii_tab,
@@ -101,7 +194,7 @@ def call_tutor_safe(ascii_tab, events_summary, user_question, engine_label, chat
             user_question=user_question,
             llm_model=DEFAULT_LLM_MODEL,
             engine_label=engine_label,
-            chat_history=chat_history,
+            chat_history=enriched_history,
         )
     except TypeError:
         return ask_guitar_tutor(
@@ -172,6 +265,7 @@ for k, v in [
     ("events_summary", None),
     ("last_engine", "GuitarCRNN"),
     ("messages", []),
+    ("user_name", None),
 ]:
     if k not in st.session_state:
         st.session_state[k] = v
@@ -224,6 +318,7 @@ with col_l:
                 st.session_state.ascii_tab = None
                 st.session_state.events_summary = None
                 st.session_state.messages = []
+                st.session_state.user_name = None
                 st.rerun()
 
         if run_clicked:
@@ -312,6 +407,7 @@ with col_r:
     with clr:
         if st.session_state.messages and st.button("Temizle", use_container_width=True):
             st.session_state.messages = []
+            st.session_state.user_name = None
             st.rerun()
 
     if not st.session_state.ascii_tab:
