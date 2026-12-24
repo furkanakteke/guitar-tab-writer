@@ -1,4 +1,5 @@
 import os
+import re
 import librosa
 import numpy as np
 import torch
@@ -29,6 +30,11 @@ _BAD_PHRASES = (
     "yay",
     "el bant",
     "sakinle tutun",
+    "pause",
+    "pauses",
+    "continue",
+    "bpm'",
+    "metnonom",
 )
 
 _EN_TO_TR = {
@@ -42,7 +48,27 @@ _EN_TO_TR = {
     "string": "tel",
     "scale": "gam",
     "tone": "ton",
+    "pause": "duraklama",
+    "pauses": "duraklamalar",
+    "continue": "devam et",
+    "exercise": "egzersiz",
+    "finger": "parmak",
+    "metronome": "metronom",
+    "clean": "temiz",
+    "smooth": "akıcı",
 }
+
+_CJK_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]+")
+_TIME_MATH_RE = re.compile(r"\[\s*\d+(?:\.\d+)?\s*(?:s|\+|-)[^\]]*\]")
+_EN_WORD_RE = re.compile(
+    r"\b(?:pause|pauses|continue|pressure|evenly|subsequent|pattern|tempo|chord|fret|string|scale|tone|finger|exercise|metronome)\b",
+    re.IGNORECASE,
+)
+_NAME_PATTERN_RE = re.compile(
+    r"\b(?:benim\s+adım|adım|ismim|ben)\s+([A-Za-zÇĞİÖŞÜçğıöşü]{2,25})",
+    re.IGNORECASE,
+)
+_INVALID_NAME_WORDS = {"bir", "şey", "kötü", "iyi", "hoca", "öğrenci", "ogrenci", "burada", "hazır", "hazir"}
 
 
 def run_crnn_short_recording_tuning(
@@ -455,6 +481,30 @@ def predict_tab_with_basic_pitch(wav_path, step_sec=0.22):
     return "\n".join(ascii_rows), "\n".join(detected_events[:45])
 
 
+def _extract_user_name(chat_history, current_question=""):
+    """
+    Sohbet geçmişinden ve mevcut sorudan kullanıcının adını yakalar.
+    """
+    sources = []
+    if chat_history:
+        for m in chat_history:
+            if m.get("role") == "user":
+                txt = (m.get("content") or "").strip()
+                if txt:
+                    sources.append(txt)
+    if current_question:
+        sources.append(current_question.strip())
+
+    detected = None
+    for txt in sources:
+        match = _NAME_PATTERN_RE.search(txt)
+        if match:
+            candidate = match.group(1).strip(".,!?").capitalize()
+            if candidate.lower() not in _INVALID_NAME_WORDS:
+                detected = candidate
+    return detected
+
+
 def _summarize_tab_facts(ascii_tab, events_summary):
     frets = []
     for ln in (ascii_tab or "").splitlines():
@@ -502,25 +552,51 @@ def _answer_note_count_directly(ascii_tab, events_summary):
     return msg
 
 
-def _clean_coach_output(text: str, user_question: str = "") -> str:
-    raw = (text or "").strip()
-    low = raw.lower()
+def _is_finger_exercise_question(user_question: str) -> bool:
+    q = (user_question or "").lower()
+    return any(k in q for k in ("parmak", "egzersiz", "drill", "çalışma", "calisma"))
 
-    if not raw or any(bad in low for bad in _BAD_PHRASES):
+
+def _default_finger_exercise(fret_range: str = "yok") -> str:
+    range_note = f" ({fret_range} perde aralığı)" if fret_range and fret_range != "yok" else ""
+    return (
+        "1. Özet: Bu kayıt için geçişlerin temizliğine ve parmak kontrolüne odaklan.\n"
+        f"2. Teknik Not: Sol elde 1=işaret, 2=orta, 3=yüzük, 4=serçe parmak düzenini koru{range_note}; telleri gereksiz kaldırma.\n"
+        "3. Çalışma:\n"
+        "- 60-70 BPM metronomla her notayı cızırtısız bas, temiz oturdukça +5 BPM artır.\n"
+        "- Ardışık iki perde geçişini 3 dakika boyunca duraksamadan tekrar et."
+    )
+
+
+def _clean_coach_output(text: str, user_question: str = "", fret_range: str = "yok") -> str:
+    raw = (text or "").strip()
+    is_exercise = _is_finger_exercise_question(user_question)
+
+    raw = _CJK_RE.sub("", raw)
+    raw = _TIME_MATH_RE.sub("", raw)
+    for en, tr in _EN_TO_TR.items():
+        raw = re.sub(rf"\b{re.escape(en)}\b", tr, raw, flags=re.IGNORECASE)
+
+    low = raw.lower()
+    has_bad_bpm = ("120 bpm" in low) or ("120bpm" in low)
+    has_time_leak = bool(re.search(r"\[\s*\d+(?:\.\d+)?s?\s*\]", raw)) or ("+" in raw and "s" in low)
+
+    if (
+        not raw
+        or any(bad in low for bad in _BAD_PHRASES)
+        or (is_exercise and (has_bad_bpm or has_time_leak or _EN_WORD_RE.search(raw)))
+    ):
         q = (user_question or "").lower()
         if "şarkı" in q or "sarki" in q:
             return "Bu kayıt için net bir şarkı adı söylenemez; tel ve perde geçişlerini yavaş tempoda takip ederek ritim hissini oturtabilirsin."
-        if "egzersiz" in q or "parmak" in q:
-            return "60-70 BPM yavaş metronomla başla, perde geçişlerinde parmakları klavyeden fazla kaldırmadan temiz basmaya odaklan."
+        if is_exercise:
+            return _default_finger_exercise(fret_range)
         return "Çaldığın kısmı sade bir dille takip et; önce geçişlerin temizliğine, sonra hızı kademeli artırmaya odaklan."
-
-    for en, tr in _EN_TO_TR.items():
-        raw = raw.replace(f" {en} ", f" {tr} ")
 
     seen = set()
     lines = []
     for ln in raw.splitlines():
-        s = ln.strip()
+        s = _EN_WORD_RE.sub("", ln).strip()
         if not s:
             continue
         key = "".join(ch for ch in s.lower() if ch.isalnum())[:60]
@@ -528,7 +604,7 @@ def _clean_coach_output(text: str, user_question: str = "") -> str:
             continue
         seen.add(key)
         lines.append(s)
-    return "\n".join(lines[:10])
+    return "\n".join(lines[:10]) if lines else _default_finger_exercise(fret_range)
 
 
 def ask_guitar_tutor(
@@ -540,10 +616,20 @@ def ask_guitar_tutor(
     chat_history=None,
 ):
     q_low = (user_question or "").lower()
+    user_name = _extract_user_name(chat_history, user_question or "")
+
+    if any(k in q_low for k in ("adım ne", "adim ne", "ismim ne", "ben kimim")):
+        if user_name:
+            return f"Adın {user_name}."
+        return "Henüz adını söylemedin; sohbete 'Ben Furkan' diye başlayabilirsin."
+
     if any(k in q_low for k in ("kaç nota", "kaç tane", "nota say", "kac nota", "kac tane")):
         return _answer_note_count_directly(ascii_tab, events_summary)
 
-    note_count, fret_range, sample_events = _summarize_tab_facts(ascii_tab, events_summary)
+    note_count, fret_range, _ = _summarize_tab_facts(ascii_tab, events_summary)
+
+    if _is_finger_exercise_question(user_question):
+        return _default_finger_exercise(fret_range)
 
     history_lines = []
     if chat_history:
@@ -553,21 +639,22 @@ def ask_guitar_tutor(
             if txt:
                 history_lines.append(f"{role}: {txt[:180]}")
     history_block = ("\nGecmis:\n" + "\n".join(history_lines) + "\n") if history_lines else ""
+    name_line = f"Ogrenci adi: {user_name}\n" if user_name else ""
 
     system_prompt = (
-        "Sade ve net bir gitar calisma karti yaz. Sadece Turkce yaz, Ingilizce kelime kullanma, "
-        "hicbir cumleyi veya satiri tekrarlama. Agir muzik teorisi terimi kullanma; "
-        "her gitar calanin anlayacagi sekilde tel, perde, parmak ve metronom (BPM) diliyle kisa yaz. "
+        "Sade ve net bir gitar calisma karti yaz. Sadece Turkce yaz, Ingilizce kelime veya "
+        "zaman damgasi kullanma, hicbir cumleyi veya satiri tekrarlama. Agir muzik teorisi terimi kullanma; "
+        "tel, perde, parmak ve metronom (BPM) diliyle kisa yaz. "
         "Verilen ozette olmayan gam, ton, akor, sarki adi veya BPM UYDURMA; emin degilsen 'Net ton cikmiyor' de. "
-        "Sayisal nota hesabi yapma ve perde listesi sayma. Tam 3 kisa bolum yaz:\n"
+        "Tam 3 kisa bolum yaz:\n"
         "1. Ozet (1-2 cumle)\n"
         "2. Teknik Not (1-2 cumle)\n"
         "3. Calisma (tam 2 madde: 60-70 BPM yavas baslangic, temiz gecis)"
     )
 
     prompt_content = (
+        f"{name_line}"
         f"Motor: {engine_label} | Nota sayisi: {note_count} | Perde araligi: {fret_range}\n"
-        f"Ornek olaylar: {sample_events}\n"
         f"{history_block}"
         f"Soru: {user_question or 'Bu bolumu sade yorumla.'}"
     )
@@ -581,7 +668,7 @@ def ask_guitar_tutor(
                 {"role": "user", "content": prompt_content},
             ],
         )
-        return _clean_coach_output(resp["message"]["content"], user_question or "")
+        return _clean_coach_output(resp["message"]["content"], user_question or "", fret_range)
     except Exception as e:
         return f"Koc baglantisi yok ({e}). Yerelde `ollama run {llm_model}` kontrol et."
 
